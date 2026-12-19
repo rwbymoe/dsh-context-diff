@@ -29,9 +29,30 @@ a long session far more than 37 injections will have happened.
 
 ## What it does
 
-On the `llm/stream` hook, it finds the **last** instruction-injection message and
-replaces its body with a line-level diff against the previously loaded version of
-each file the message carries.
+On the `agent/pre-step` hook, it finds the **last** instruction-injection message
+among the messages admitted for this step and replaces its body with a line-level
+diff against the previously loaded version of each file the message carries.
+
+That message has not been appended to the session surface yet and has not been
+frozen into a request, so replacing it there is the last point at which a new
+injection can still be changed. The listener registers with `prepend: true` so it
+is the outermost one: it awaits `next()` (letting `dsh-agent-instructions` insert
+the new injection) and only then rewrites that one message.
+
+> **History note.** Up to and including 0.2.0 this hooked `llm/stream` and
+> returned `next({ ...options, messages: nextMessages })`. That never worked.
+> cordis' `waterfall` defines `next = () => dispatch()` and **discards any
+> argument**, and `dsh-llm`'s inner closure captured the original `options`, so
+> the adapter always received the full text. On top of that `dsh-agent-loop`
+> `deepFreeze`s the request before `llm.stream`, so assigning
+> `options.messages` in place throws. Measured on a real cordis instance: the
+> plugin logged `DIFF … 14869B -> 482B` while the adapter received the 15072B
+> original. See `CHANGELOG.md`.
+
+Measured on a real session after the fix: a one-line edit to `AGENTS.md` was
+recorded as a **432 B** diff and the next step's `inputTokens` rose by **462**;
+the same edit before the fix went out as the 57,803 B full file and cost
+**+18,248** tokens.
 
 A message can carry more than one file: `changes[]` is an array and the body is
 those files' sections joined together. Each file is diffed against **its own**
@@ -68,20 +89,22 @@ already have, not the full file.
 The full file always stays on disk, so the model can read it when it needs exact
 wording.
 
-**The session log is never modified** — only the outgoing request is.
+**Messages already in the session are never modified** — only the injection being
+admitted right now, and only its content; its `source` is left byte-identical so
+the host's own dedupe keeps working.
 
 ## Design constraints
 
-1. **Never touch history.** Only the last injection is rewritten, and each
-   message is rewritten at most once.
+1. **Never touch history.** Only the injection admitted in this step is
+   rewritten, and each message is rewritten at most once.
 2. **First load and post-compaction are full text.** Compaction rebuilds the
    context, so the baseline is cleared and the next injection re-establishes it.
-3. **fail-open.** Any error returns the original request untouched and logs at
+3. **fail-open.** Any error returns the original decision untouched and logs at
    `error` level. Spending extra tokens beats reading a wrong rule.
 4. **No file IO at all.** The plugin neither reads nor writes a file — no cache,
    no state file, no log. Everything it needs comes from the messages it is given,
-   and everything it produces goes into the outgoing request. Its state is one
-   in-memory map that a restart simply drops, and dropping it is the safe
+   and everything it produces goes into the message being admitted. Its state is
+   one in-memory map that a restart simply drops, and dropping it is the safe
    direction: the next injection arrives as full text and re-establishes it.
 5. **Never worse than off.** If the rendered diff would be at least as large as
    the original text (measured in bytes), the full text is sent instead and the
@@ -109,16 +132,25 @@ notices and images are never modified.
 dsh plugin --profile web add dsh-context-diff
 ```
 
-Or link a local checkout:
+That is the whole install. `dsh plugin add` records the bundle in
+`dsh.profile.bundles` and picks up the patch this package ships
+(`dsh.bundle.patch` → `cordis.patch.yml`), so `package.json` needs no manual
+edit.
+
+Installing this way also gets you the version block in the plugin page
+(重新检查 / 可更新到 …): DSH reads newer releases from the registry for packages
+installed **from the registry under their own name**. Installing from a git URL
+or linking a directory does not — those are development setups.
+
+To work on the plugin itself, link a local checkout instead:
 
 ```bash
 cd ~/.dsh/profiles/web
 pnpm add link:/path/to/dsh-context-diff
 ```
 
-Then add `dsh-context-diff` to the `dsh.profile.bundles` array in the profile's
-`package.json`. The plugin ships its own `cordis.patch.yml` (referenced from
-`dsh.bundle.patch`), so that is the only entry needed — no separate Host row.
+A linked checkout loads your working copy directly, so edits take effect without
+a release. The trade-off is that it never reports an update.
 
 Restart DSH. To watch what it does, set `DSH_CONTEXT_DIFF_DEBUG=1` before starting
 it. One line per decision then goes to **stdout** (and so to whatever captures the

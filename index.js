@@ -12,14 +12,23 @@
  *
  * ## What it does
  *
- * On the `llm/stream` hook it replaces the body of the **last** instruction
- * injection with a line-level diff. **It does not touch the host, does not
- * touch the session log, and changes only the content of this one request.**
+ * On the `agent/pre-step` hook it replaces the body of the **newly admitted**
+ * instruction injection with a line-level diff, before that message is
+ * appended to the surface and therefore before it reaches any request.
+ *
+ * ⚠️ It used to hook `llm/stream` and return `next({ ...options, messages })`.
+ * That never worked: cordis' `waterfall` defines `next = () => dispatch()` and
+ * drops any argument, and `dsh-llm` captures the original `options` in its
+ * inner closure — so the adapter always received the original full text. The
+ * request object is also `deepFreeze`d by `dsh-agent-loop`, so mutating
+ * `options.messages` in place throws. `agent/pre-step` is the last point where
+ * a new injection is still an ordinary, replaceable array element.
  *
  * ## Three hard constraints
  *
- * 1. **Never touch history.** Only the last `agent-instructions` message is
- *    rewritten, and each message is rewritten at most once.
+ * 1. **Never touch history.** Only the injection admitted in this step is
+ *    rewritten; messages already in the surface are never modified, and each
+ *    message is rewritten at most once.
  * 2. **First load and post-compaction are full text.** With no baseline to
  *    compare against, the message passes through untouched. A compaction
  *    rebuilds the context, so the baseline is cleared and the next injection
@@ -52,7 +61,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 /** Build stamp, so it is obvious which copy is running. */
-export const BUILD = '2026-11-18T01:30+08:00 · context-diff · per-file baseline + EOL-normalised + Myers + zero deps + fail-open + read-only'
+export const BUILD = '2026-12-20T04:40+08:00 · context-diff 0.3.0 · agent/pre-step takeover (was llm/stream: never reached the wire) · verified on a real session (432B diff, +462 tok vs +18248) · per-file baseline + EOL-normalised + Myers + zero deps + fail-open + read-only'
 
 export const name = 'dsh-context-diff'
 export const inject = []
@@ -563,31 +572,49 @@ export function apply(ctx) {
     }
   })
 
-  ctx.on('llm/stream', (options, next) => {
+  /* ── Where the rewrite happens ──
+   *
+   * `agent/pre-step`, registered with `prepend: true` so this listener is the
+   * **outermost** one: `await next()` runs every other listener first, and only
+   * then do we look at `decision.messages`. That is the one moment a newly
+   * admitted injection is still an ordinary array element that has not been
+   * appended to the session surface and has not been frozen into a request.
+   *
+   * ⚠️ Do not move this back to `llm/stream`. That hook never reached the wire:
+   * `cordis`'s `waterfall` defines `next = () => dispatch()` and throws away any
+   * argument, and `dsh-llm`'s inner closure captured the original `options`. On
+   * top of that `dsh-agent-loop` `deepFreeze`s the request before `llm.stream`,
+   * so mutating `options.messages` in place throws. Both were measured on a real
+   * cordis instance: the plugin logged a 14869B -> 482B diff while the adapter
+   * still received the 15072B original.
+   */
+  ctx.on('agent/pre-step', async (payload, next) => {
+    const decision = await next()
     try {
-      const messages = options?.messages
-      if (!Array.isArray(messages) || messages.length === 0) return next()
+      if (decision?.kind === 'reject') return decision
+      const admitted = decision?.messages
+      if (!Array.isArray(admitted) || admitted.length === 0) return decision
 
       // Only the last instruction injection is rewritten
       let idx = -1
-      for (let i = messages.length - 1; i >= 0; i--) {
-        if (isInstructionMessage(messages[i])) { idx = i; break }
+      for (let i = admitted.length - 1; i >= 0; i--) {
+        if (isInstructionMessage(admitted[i])) { idx = i; break }
       }
-      if (idx < 0) return next()
+      if (idx < 0) return decision
 
-      const msg = messages[idx]
+      const msg = admitted[idx]
 
       // Each message is rewritten at most once. Track that on a marker keyed by
       // the message id alone, because the per-file states below are keyed by path.
       const msgId = String(msg?.id ?? '')
-      if (msgId !== '' && injectedMessages.has(msgId)) return next()
+      if (msgId !== '' && injectedMessages.has(msgId)) return decision
 
       const text = textOf(msg)
       const changes = msg?.source?.changes
       const split = splitSections(text, changes)
       if (split.reason !== undefined) {
         if (debugOn()) console.log(`[context-diff] SKIP cannot split: ${split.reason} (len=${text.length})`)
-        return next()
+        return decision
       }
 
       /* ── Decide, per file, what this turn looks like ──
@@ -663,7 +690,7 @@ export function apply(ctx) {
       if (plans.every((p) => p.kind === 'same')) {
         if (msgId !== '') injectedMessages.add(msgId)
         if (debugOn()) console.log('[context-diff] SKIP identical to baseline')
-        return next()
+        return decision
       }
 
       /* Baseline bookkeeping, done once and in one place: every file we saw the
@@ -687,7 +714,7 @@ export function apply(ctx) {
             .join(' ')
           console.log(`[context-diff] PASS THROUGH (${why})`)
         }
-        return next()
+        return decision
       }
 
       /* Every section is `same` or a worth-it `changed`: rewrite the message.
@@ -720,7 +747,7 @@ export function apply(ctx) {
       out.push('`-` removed, `+` added, unprefixed lines are context anchors. Everything else is unchanged.')
 
       const rendered = out.join('\n')
-      const nextMessages = messages.slice()
+      const nextMessages = admitted.slice()
       nextMessages[idx] = { ...msg, content: [{ type: 'text', text: rendered }] }
 
       commitBaselines()
@@ -735,13 +762,13 @@ export function apply(ctx) {
         )
       }
 
-      return next({ ...options, messages: nextMessages })
+      return { ...decision, messages: nextMessages }
     } catch (e) {
       // fail-open: pass the original through, and make the error visible
       shout(ctx, `rewrite failed, falling back to full text: ${e?.message ?? e}`)
-      return next()
+      return decision
     }
-  })
+  }, { prepend: true })
 
   console.log(`[context-diff] loaded ${BUILD} (debug=${debugOn() ? 'on' : 'off'})`)
 }

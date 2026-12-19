@@ -2,6 +2,84 @@
 
 All notable changes to this project, newest first.
 
+## 0.3.0
+
+**The diff was never reaching the model.** From the day 0.1.0 was installed
+(2026-11-18) until 2026-12-20, every version shipped this bug: the plugin
+computed a diff, logged it, advanced its baseline — and the adapter still
+received the full text.
+
+This is a **minor** bump, not a patch: the rewrite point moved from `llm/stream`
+to `agent/pre-step`, so what the session log records for a new instruction
+injection is now the diff rather than the full file. Anything reading those
+messages sees the smaller body.
+
+### Why it never worked
+
+The rewrite lived on the `llm/stream` hook and ended with:
+
+```js
+return next({ ...options, messages: nextMessages })
+```
+
+Two independent reasons that cannot work:
+
+1. **cordis' `waterfall` discards the argument.** `next` is defined as
+   `() => dispatch()` (`cordis/lib/index.js`), so the object passed to `next()`
+   is thrown away; `dsh-llm`'s inner closure had already captured the original
+   `options`, so the adapter always saw the original `messages`.
+2. **The request is frozen.** `dsh-agent-loop` `deepFreeze`s the request before
+   `llm.stream`, and the `llm/stream` contract says listeners "read it, never
+   rewrite it". Assigning `options.messages` in place throws
+   `Cannot assign to read only property 'messages'`.
+
+Measured on a real cordis instance: the plugin logged `DIFF … 14869B -> 482B`
+while the adapter received the 15072B original. In a real session, ten such
+`DIFF` decisions were each followed by a prompt jump of +17k–19k tokens — the
+full 56 KB injection — never the diff.
+
+### The fix: rewrite on `agent/pre-step`
+
+The plugin now registers on `agent/pre-step` with `prepend: true`, so it is the
+outermost listener: it awaits `next()` (letting `dsh-agent-instructions` insert
+the newly composed injection into `decision.messages`) and then replaces that
+one message's `content` with the diff, returning a shallow copy of the decision.
+
+That is the last point where a new injection is still an ordinary array element:
+it has not been appended to the session surface and has not been frozen into a
+request. Messages already in the surface are still never touched, and the
+message's `source` (including `changes[]` and `baseline`) is left byte-identical
+so the host's own digest-based dedupe keeps working.
+
+### Tests
+
+The old suite grepped source shapes (`nextMessages[idx] =`, `!messages.splice`)
+and hand-rolled `next(o)` — it asserted the plugin's *assumption* that `next()`
+accepts arguments, which is why a month of green checks hid a dead feature.
+The suite now runs a **real cordis `Context`**, a real `ctx.waterfall`, and
+replicates `dsh-agent-instructions`' own pre-step insertion, then asserts that
+the message that would be appended already carries the diff.
+
+`tools/try-context-diff.mjs` was rewritten the same way.
+
+### Verified on a real session
+
+After restarting DSH (host started 04:23:41, plugin written 03:57), the test was
+a real edit to a real `AGENTS.md`: one line appended, then removed again.
+
+| | before (2026-12-20 04:14, old code) | after (04:35, this version) |
+|---|---|---|
+| body of the new `user/message` | 57,803 B full file | **432 B diff** |
+| that step's `inputTokens` delta | **+18,248** | **+462** |
+| removed again, same way | — | 432 B diff, delta +452 |
+
+Both injections carry `source.kind = "agent-instructions"` with the original
+`changes[]` and digest untouched, and `surfaceOp: "append"`. The host log shows
+`DIFF 1 file(s): AGENTS.md 1h | file text 57711B -> diff 426B, message 432B` —
+this time that line is backed by what the session actually recorded.
+
+---
+
 ## 0.2.0
 
 This release widens what the plugin can handle. Earlier versions assumed one
