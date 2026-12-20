@@ -613,6 +613,34 @@ export function apply(ctx) {
     }
   })
 
+  /* ── An agent going away takes its baselines with it ──
+   *
+   * Baselines are now per session, and a session's baseline is a full copy of
+   * the instruction files it loaded — ~65 KB per file, several files each.
+   * Dream sub-sessions and subagents are created and disposed constantly, so
+   * without this the map would only ever grow. Dropping a disposed session's
+   * entries is safe in the same direction as a restart: if that session comes
+   * back, its next injection is full text and re-establishes them.
+   *
+   * A listener that throws here must not break disposal: contain it, log it,
+   * and never write a file.
+   */
+  ctx.on('agent/disposed', (payload) => {
+    try {
+      const sid = payload?.agent?.session?.id ?? payload?.agent?.id
+      if (typeof sid !== 'string' || sid === '') return
+      let n = 0
+      for (const key of [...states.keys()]) {
+        if (!key.startsWith(`${sid}\u0000`)) continue
+        states.delete(key)
+        n++
+      }
+      if (debugOn() && n > 0) console.log(`[context-diff] DISPOSED dropped ${n} baseline(s) (${sid.slice(0, 8)})`)
+    } catch (e) {
+      shout(ctx, `dispose listener failed: ${e?.message ?? e}`)
+    }
+  })
+
   /* ── Where the rewrite happens ──
    *
    * `agent/pre-step`, registered with `prepend: true` so this listener is the

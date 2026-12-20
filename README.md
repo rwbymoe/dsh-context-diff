@@ -168,6 +168,7 @@ host's output — redirect it to a file if you want to keep it):
 | `PASS THROUGH (path:removed …)` | the file is gone; nothing to diff against |
 | `DIFF 2 file(s): … 1h, 1h \| file text 46577B -> diff 1263B` | rewritten, with the saving |
 | `COMPACTION reset N baseline(s) (session-)` | that session's baselines cleared; its next injection is full text |
+| `DISPOSED dropped N baseline(s) (session-)` | that agent went away; its baselines were dropped |
 
 **The plugin writes no file of its own** — that output is the host's stdout, not a
 file this plugin opens.

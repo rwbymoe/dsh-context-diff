@@ -35,6 +35,9 @@ full text went out — even though the main session had never seen those diffs.
   `session/event` carries).
 - `compaction/end` clears only the compacting session's entries. With no id to
   match, it clears everything — the old, safe direction.
+- `agent/disposed` drops that session's entries: dream sub-sessions and
+  subagents come and go constantly, and a per-session baseline is a full copy
+  of every instruction file it loaded. Without this the map would only grow.
 - No payload agent (older host, or a hand-built hook call): one shared bucket,
   i.e. exactly 0.3.1's behaviour rather than a wrong answer.
 - Still one in-memory map, still zero file IO. A restart drops it, so each
@@ -42,11 +45,12 @@ full text went out — even though the main session had never seen those diffs.
 
 ### Verified
 
-`tools/check-context-diff.mjs` grew from 84 to 95 assertions, including a new
+`tools/check-context-diff.mjs` grew from 84 to 98 assertions, including a new
 group A3 that runs the real cordis waterfall with two sessions: a sibling's
 baseline neither hands you a diff you cannot apply nor skips you into full
-text, a sibling's compaction does not clear your baseline, and your own
-compaction does.
+text, a sibling's compaction does not clear your baseline, your own compaction
+does, and a disposed session's baseline is dropped without touching anyone
+else's.
 
 ## 0.3.1
 
