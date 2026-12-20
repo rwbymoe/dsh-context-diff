@@ -57,8 +57,17 @@ jobs:
         env:
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
+          set -euo pipefail
           if [ "$DRY_RUN" = "true" ]; then
-            npm publish --registry=https://registry.npmjs.org/ --dry-run --loglevel=verbose
+            # A dry run does not fail when authentication is missing, so assert
+            # on the verbose line npm logs only after a successful OIDC exchange.
+            npm publish --registry=https://registry.npmjs.org/ --dry-run --force --loglevel=verbose 2>&1 | tee publish.log
+            if grep -q "Successfully retrieved and set token" publish.log; then
+              echo "OIDC token exchange succeeded"
+            else
+              echo "::error::no OIDC token — check the trusted publisher settings (org/user, repo, workflow filename, allowed actions)"
+              exit 1
+            fi
           else
             npm publish --registry=https://registry.npmjs.org/
           fi
