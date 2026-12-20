@@ -61,7 +61,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 /** Build stamp, so it is obvious which copy is running. */
-export const BUILD = '2026-12-20T04:40+08:00 · context-diff 0.3.0 · agent/pre-step takeover (was llm/stream: never reached the wire) · verified on a real session (432B diff, +462 tok vs +18248) · per-file baseline + EOL-normalised + Myers + zero deps + fail-open + read-only'
+export const BUILD = '2026-12-20T15:05+08:00 · context-diff 0.3.1 · first release via npm trusted publishing (OIDC + provenance) · same code as 0.3.0: agent/pre-step takeover (was llm/stream: never reached the wire) · verified on a real session (432B diff, +462 tok vs +18248) · per-file baseline + EOL-normalised + Myers + zero deps + fail-open + read-only'
 
 export const name = 'dsh-context-diff'
 export const inject = []

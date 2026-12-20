@@ -2,6 +2,22 @@
 
 All notable changes to this project, newest first.
 
+## 0.3.1
+
+**No functional change.** Same plugin code as 0.3.0; the build stamp and the
+version number are the only differences.
+
+This is the first release published by **npm trusted publishing**: the
+`.github/workflows/publish.yml` workflow runs on a `v*` tag, exchanges a
+GitHub Actions OIDC token for a short-lived npm token, and publishes — no
+long-lived npm token and no interactive 2FA involved. 0.3.0 was pushed by hand
+with a bypass-2FA token and therefore carries no provenance attestation; from
+this release on every publish is signed and traceable to the workflow run.
+
+It also completes the trusted-publisher configuration: a newly added trusted
+publisher must succeed at least once within two days, or it expires and can
+only be deleted and recreated.
+
 ## 0.3.0
 
 **The diff was never reaching the model.** From the day 0.1.0 was installed
