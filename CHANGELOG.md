@@ -2,6 +2,52 @@
 
 All notable changes to this project, newest first.
 
+## 0.3.2
+
+**One session no longer speaks for another.** The baseline is now keyed by
+**(session, file path)** instead of file path alone, and a `compaction/end`
+only clears the baselines of the session that compacted.
+
+### What was wrong
+
+0.3.1 kept one baseline per file path, shared by every session. But "what the
+model has in its context" is a property of **one** session: two sessions that
+load the same `AGENTS.md` each hold their own copy.
+
+Measured on a real session, one restart window (2026-12-20 04:23 → 16:43):
+
+| | |
+|---|---|
+| Injections that went out as full text because another session had advanced the shared baseline | 5 |
+| Of those, what a per-session baseline would have sent instead | 1,468 B / 18,751 B / 4,338 B / 1,665 B / 12,439 B |
+| Full-text bytes that could have been saved | ~268 KB |
+| One more full-text injection caused by a **sibling session's compaction** clearing this session's baseline | 64,966 B (a 7,375 B diff was possible) |
+
+The mechanism: a dream sub-session edited `AGENTS.md` and got 7 diffs, each
+advancing the shared baseline. The main session's next injection was then
+byte-identical to that baseline, so it hit `SKIP identical to baseline` and the
+full text went out — even though the main session had never seen those diffs.
+
+### What changed
+
+- `states` is keyed `(sessionId, filePath)`. The session id comes from the
+  `agent/pre-step` payload (`agent.session.id`, the same header id that
+  `session/event` carries).
+- `compaction/end` clears only the compacting session's entries. With no id to
+  match, it clears everything — the old, safe direction.
+- No payload agent (older host, or a hand-built hook call): one shared bucket,
+  i.e. exactly 0.3.1's behaviour rather than a wrong answer.
+- Still one in-memory map, still zero file IO. A restart drops it, so each
+  session's first injection after a restart is full text.
+
+### Verified
+
+`tools/check-context-diff.mjs` grew from 84 to 95 assertions, including a new
+group A3 that runs the real cordis waterfall with two sessions: a sibling's
+baseline neither hands you a diff you cannot apply nor skips you into full
+text, a sibling's compaction does not clear your baseline, and your own
+compaction does.
+
 ## 0.3.1
 
 **No functional change.** Same plugin code as 0.3.0; the build stamp and the

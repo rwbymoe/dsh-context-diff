@@ -31,7 +31,8 @@ a long session far more than 37 injections will have happened.
 
 On the `agent/pre-step` hook, it finds the **last** instruction-injection message
 among the messages admitted for this step and replaces its body with a line-level
-diff against the previously loaded version of each file the message carries.
+diff against the previously loaded version of each file the message carries, **as
+that session itself loaded it**.
 
 That message has not been appended to the session surface yet and has not been
 frozen into a request, so replacing it there is the last point at which a new
@@ -98,14 +99,16 @@ the host's own dedupe keeps working.
 1. **Never touch history.** Only the injection admitted in this step is
    rewritten, and each message is rewritten at most once.
 2. **First load and post-compaction are full text.** Compaction rebuilds the
-   context, so the baseline is cleared and the next injection re-establishes it.
+   context, so **that session's** baselines are cleared and its next injection
+   re-establishes them.
 3. **fail-open.** Any error returns the original decision untouched and logs at
    `error` level. Spending extra tokens beats reading a wrong rule.
 4. **No file IO at all.** The plugin neither reads nor writes a file — no cache,
    no state file, no log. Everything it needs comes from the messages it is given,
    and everything it produces goes into the message being admitted. Its state is
-   one in-memory map that a restart simply drops, and dropping it is the safe
-   direction: the next injection arrives as full text and re-establishes it.
+   one in-memory map keyed by session and file path, that a restart simply drops,
+   and dropping it is the safe direction: the next injection arrives as full text
+   and re-establishes it.
 5. **Never worse than off.** If the rendered diff would be at least as large as
    the original text (measured in bytes), the full text is sent instead and the
    baseline still advances.
@@ -164,7 +167,7 @@ host's output — redirect it to a file if you want to keep it):
 | `PASS THROUGH (path:not-worth-it …)` | the diff would not be smaller than the file |
 | `PASS THROUGH (path:removed …)` | the file is gone; nothing to diff against |
 | `DIFF 2 file(s): … 1h, 1h \| file text 46577B -> diff 1263B` | rewritten, with the saving |
-| `COMPACTION reset N baseline(s)` | baselines cleared; the next injection is full text |
+| `COMPACTION reset N baseline(s) (session-)` | that session's baselines cleared; its next injection is full text |
 
 **The plugin writes no file of its own** — that output is the host's stdout, not a
 file this plugin opens.
@@ -186,15 +189,14 @@ never-worse-than-off guard would discard it anyway.
 - **Line granularity.** Changing a few characters inside one line produces one
   `-` line and one `+` line, not a character-level diff.
 
-- **Baseline is per file path, not per session.** Two sessions that use the same
-  file share one baseline, and the entry count stays bounded by the number of
-  instruction files rather than by sessions. The usual consequence is benign:
-  once one session has advanced the baseline, the other's injection compares
-  equal and is passed through, so it receives the host's **full text** — nothing
-  is lost, that one request just gets no saving. The narrow exception is two
-  sessions injecting the same file in the same moment as an edit lands, where one
-  of them can be shown a diff relative to the version the other one loaded. When
-  it matters, read the file; the copy on disk is authoritative.
+- **Baselines are per (session, file path), and in memory only.** A restart
+  drops them, so each session's first injection after a restart is full text.
+  Two sessions that load the same file keep separate baselines, because what a
+  model has in its context is a property of **one session**. (Up to 0.3.1 the
+  baseline was per file path and shared across sessions: a sibling session
+  advancing it made this session's injection compare equal and go out as full
+  text — measured on a real session, ~324 KB over one window — and a sibling's
+  compaction cleared this session's baseline too.)
 
 - **Approximation for huge differences.** See `Algorithm`.
 

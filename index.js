@@ -31,8 +31,8 @@
  *    message is rewritten at most once.
  * 2. **First load and post-compaction are full text.** With no baseline to
  *    compare against, the message passes through untouched. A compaction
- *    rebuilds the context, so the baseline is cleared and the next injection
- *    re-establishes it in full.
+ *    rebuilds the context, so that session's baselines are cleared and its
+ *    next injection re-establishes them in full.
  * 3. **fail-open.** Any error lets the original request through and reports
  *    to `logger.error` and `console.error`. Spending extra tokens beats
  *    reading a wrong rule.
@@ -43,8 +43,9 @@
  * body it needs is already in the message it is given. No state file, no
  * cache file, no diagnostic log.
  *
- * Its state is one in-memory map, dropped on restart. Dropping it is the safe
- * direction: the next injection arrives as full text and re-establishes it.
+ * Its state is one in-memory map, keyed by session and file path, dropped on
+ * restart. Dropping it is the safe direction: the next injection arrives as
+ * full text and re-establishes it.
  *
  * Diagnostics go to stdout via `console.log`, because `ctx.logger` output does
  * not reach a terminal or a file on every host. For a line per decision, set
@@ -61,7 +62,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 /** Build stamp, so it is obvious which copy is running. */
-export const BUILD = '2026-12-20T15:05+08:00 · context-diff 0.3.1 · first release via npm trusted publishing (OIDC + provenance) · same code as 0.3.0: agent/pre-step takeover (was llm/stream: never reached the wire) · verified on a real session (432B diff, +462 tok vs +18248) · per-file baseline + EOL-normalised + Myers + zero deps + fail-open + read-only'
+export const BUILD = '2026-12-20T17:43+08:00 · context-diff 0.3.2 · per-session baselines: one session no longer advances (or clears) another session\'s baseline · agent/pre-step takeover · EOL-normalised + Myers + zero deps + fail-open + read-only + in-memory only'
 
 export const name = 'dsh-context-diff'
 export const inject = []
@@ -511,9 +512,9 @@ export function apply(ctx) {
   /**
    * Per-file state.
    *
-   * Keyed by **one file path**. A single injection message can carry several
-   * files (`changes[]` is an array), and each one gets its own entry, so their
-   * baselines never mix.
+   * Keyed by **one session and one file path**. A single injection message can
+   * carry several files (`changes[]` is an array), and each one gets its own
+   * entry, so their baselines never mix.
    *
    * This was wrong before: the key was `changes[0].path` and the baseline was
    * the whole joined body, so a message carrying `~/.dsh/AGENTS.md` + `AGENTS.md`
@@ -521,8 +522,17 @@ export function apply(ctx) {
    * compared a single file against the joined pair and reported the other file
    * as deleted. Measured on a real session: 20 of 493 injections were affected.
    *
-   * A file that two sessions both use still shares one baseline. The entry count
-   * is therefore bounded by the number of instruction files, not by sessions.
+   * ⚠️ **The session is part of the key** (0.3.2). What a model has in its
+   * context is a property of **one session**: two sessions that load the same
+   * file each hold their own copy, and one of them advancing its copy tells you
+   * nothing about the other. Keying on the path alone made the plugin treat
+   * another session's edit as known to this one: measured on a real session,
+   * 5 injections (plus one cross-session compaction) went out as full text —
+   * ~324 KB — because a sibling session had advanced the shared baseline, so
+   * this session's injection compared equal and was passed through.
+   *
+   * Still one in-memory map, still dropped on restart. A restart just means the
+   * next injection per session is full text again, which is the safe direction.
    *
    * @type {Map<string, {baseline: string|null, injected: Set<string>, rewritten: number}>}
    */
@@ -536,6 +546,28 @@ export function apply(ctx) {
     }
     return s
   }
+
+  /**
+   * The session an injection belongs to.
+   *
+   * `agent/pre-step` carries the agent (cordis' fused dispatch adds it), and a
+   * Session's id is its header id — the same string `session/event` hands the
+   * compaction listener, so both sides agree on the key.
+   *
+   * Falls back to the empty string when there is no agent (an older host, or a
+   * test that dispatches the hook without one): everything then shares one
+   * bucket, which is the 0.3.1 behaviour rather than a wrong answer.
+   *
+   * @param {object} payload the `agent/pre-step` payload
+   * @returns {string}
+   */
+  const sessionIdOf = (payload) => {
+    const id = payload?.agent?.session?.id ?? payload?.agent?.id
+    return typeof id === 'string' ? id : ''
+  }
+
+  /** One state per (session, file path). */
+  const keyOf = (sessionId, filePath) => `${sessionId}\u0000${filePath}`
 
   /**
    * Message ids already rewritten, so one message is never rewritten twice.
@@ -557,16 +589,25 @@ export function apply(ctx) {
     } catch { return '' }
   }
 
-  // ── A compaction invalidates every baseline: the next injection is full text ──
+  // ── A compaction invalidates that session's baselines: its next injection is full text ──
   ctx.on('session/event', (session, event) => {
     try {
       if (event?.type !== 'compaction/end') return
-      const n = states.size
-      for (const s of states.values()) {
+      /* Only the compacting session's own baselines are stale. Another session
+       * compacting says nothing about what this one still holds — clearing
+       * everyone's made a later edit go out as full text for no reason
+       * (measured: a sibling session's compaction turned a 7,375 B diff into a
+       * 64,966 B full injection). With no id to match, fall back to clearing
+       * everything, which is the old, safe direction. */
+      const sid = typeof session?.id === 'string' ? session.id : ''
+      let n = 0
+      for (const [key, s] of states) {
+        if (sid !== '' && !key.startsWith(`${sid}\u0000`)) continue
         s.baseline = null
         s.injected.clear()
+        n++
       }
-      if (debugOn()) console.log(`[context-diff] COMPACTION reset ${n} baseline(s) (${String(session?.id ?? '').slice(0, 8)})`)
+      if (debugOn()) console.log(`[context-diff] COMPACTION reset ${n} baseline(s) (${sid.slice(0, 8) || 'unknown session'})`)
     } catch (e) {
       shout(ctx, `compaction listener failed: ${e?.message ?? e}`)
     }
@@ -594,6 +635,9 @@ export function apply(ctx) {
       if (decision?.kind === 'reject') return decision
       const admitted = decision?.messages
       if (!Array.isArray(admitted) || admitted.length === 0) return decision
+
+      // Whose context this is. Every baseline below belongs to this session.
+      const sessionId = sessionIdOf(payload)
 
       // Only the last instruction injection is rewritten
       let idx = -1
@@ -634,7 +678,7 @@ export function apply(ctx) {
       let mustPassThrough = false
 
       for (const section of split.sections) {
-        const st = stateOf(section.path)
+        const st = stateOf(keyOf(sessionId, section.path))
 
         if (section.action === 'remove') {
           /* The file is gone. Drop the baseline; the `Instructions removed:`
