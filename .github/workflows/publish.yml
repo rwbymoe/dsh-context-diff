@@ -6,15 +6,23 @@ name: publish
 #   https://www.npmjs.com/package/dsh-context-diff -> Settings -> Trusted Publisher
 #   GitHub Actions · org/user: rwbymoe · repository: dsh-context-diff
 #   workflow filename: publish.yml
+#   and allow direct publishing ("npm publish")
 #
 # Release: bump the version in package.json, commit, then push a tag:
 #   git tag v0.3.1 && git push origin v0.3.1
+#
+# Smoke test without publishing: run this workflow by hand with dry_run = true.
 
 on:
   push:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Only run npm publish --dry-run (no registry write)'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -46,4 +54,11 @@ jobs:
         run: node --check index.js
 
       - name: Publish
-        run: npm publish --registry=https://registry.npmjs.org/
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            npm publish --registry=https://registry.npmjs.org/ --dry-run --loglevel=verbose
+          else
+            npm publish --registry=https://registry.npmjs.org/
+          fi
